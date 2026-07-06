@@ -23,6 +23,16 @@ from .watcher import start_watching
 from . import __version__
 
 
+def _render_error_cause(exc: BaseException) -> str:
+    """レンダリング例外を、利用者向けの短い原因メッセージに変換する。"""
+    if isinstance(exc, MemoryError):
+        return "メモリ不足です（ドキュメントが大きすぎる可能性があります）"
+    msg = str(exc).strip()
+    # cairo のサーフェスサイズ上限（各辺 32767px）超過など
+    if "too big" in msg or "invalid value" in msg:
+        return f"描画サイズが上限を超えました（{msg or 'cairo surface size'}）"
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
 
 # --------------------------------------------------------------------------
 # Viewport / フレーム合成
@@ -59,6 +69,7 @@ class App:
         self._lock = threading.Lock()
         self.renderer = None
         self.result = None
+        self.render_error_msg: str | None = None   # 直近の描画失敗の原因（成功時 None）
         self.nodes = []
         self.canvas_width = 0
         self.zoom = 1.0
@@ -79,6 +90,26 @@ class App:
         self.result = self.renderer.render_document(self.nodes, q)
         self.match_positions = self.result.match_positions
 
+    def safe_rerender(self, canvas_width: int) -> str | None:
+        """rerender をラップし、失敗しても例外を投げずに原因文字列を返す（成功時 None）。
+        失敗時は直前の描画結果（self.result）を保持したままにする。"""
+        try:
+            self.rerender(canvas_width)
+        except Exception as e:
+            self.render_error_msg = _render_error_cause(e)
+            return self.render_error_msg
+        self.render_error_msg = None
+        return None
+
+    def safe_reload(self) -> str | None:
+        """ファイル再読込 + 再描画を安全に行う。失敗時は原因文字列を返す（成功時 None）。"""
+        try:
+            self.load()
+        except Exception as e:
+            self.render_error_msg = _render_error_cause(e)
+            return self.render_error_msg
+        return self.safe_rerender(self.canvas_width)
+
     def set_zoom(self, new_zoom: float, content_h: int) -> bool:
         """ズーム率を変更して再レンダリング。スクロール位置は相対保持。"""
         new_zoom = max(0.4, min(4.0, round(new_zoom, 2)))
@@ -86,8 +117,11 @@ class App:
             return False
         total_old = self.result.total_height if self.result else 1
         frac = self.viewport.y_offset / total_old if total_old else 0.0
+        old_zoom = self.zoom
         self.zoom = new_zoom
-        self.rerender(self.canvas_width)
+        if self.safe_rerender(self.canvas_width) is not None:
+            self.zoom = old_zoom   # 反映できなかったのでズーム率を元に戻す
+            return True            # ステータスバーにエラーを出すため再描画はさせる
         self.viewport.y_offset = int(frac * self.result.total_height)
         self.viewport.clamp(self.result.total_height, content_h)
         return True
@@ -130,6 +164,10 @@ class App:
         return buf.getvalue()
 
     def _statusbar_text(self, total, content_h) -> str:
+        # 描画に失敗している間は、通常情報の代わりに原因を表示する（幅超過分は
+        # render_statusbar 側でクリップされる）。
+        if self.render_error_msg:
+            return f" ⚠ 表示できません — {self.render_error_msg}"
         max_off = max(1, total - content_h)
         pct = min(100, round(self.viewport.y_offset / max_off * 100)) if max_off else 100
         name = os.path.basename(self.filepath)
@@ -159,8 +197,15 @@ class App:
 def render_to_file(filepath: str, out_path: str, width: int,
                    *, allow_external: bool = True):
     app = App(filepath, allow_external=allow_external)
-    app.load()
-    app.rerender(width)
+    try:
+        app.load()
+    except Exception as e:
+        print(f"エラー: 読み込みに失敗しました: {_render_error_cause(e)}", file=sys.stderr)
+        sys.exit(1)
+    if app.safe_rerender(width) is not None:
+        print("エラー: ドキュメントを表示できません。", file=sys.stderr)
+        print(f"原因: {app.render_error_msg}", file=sys.stderr)
+        sys.exit(1)
     for w in app.renderer.warnings:
         print(f"[warn] {w}", file=sys.stderr)
     app.result.image.convert("RGB").save(out_path, format="PNG")
@@ -199,7 +244,13 @@ def run_interactive(filepath: str, *, allow_external: bool = True):
             sys.exit(1)
 
         pw, ph = kitty.get_terminal_pixel_size()
-        app.rerender(pw)
+        # 初回描画に失敗し、表示できるフレームが 1 枚も無いときは、端末を復帰させて
+        # から原因を出力して終了する（生のトレースバックは見せない）。
+        if app.safe_rerender(pw) is not None and app.result is None:
+            cleanup()
+            print("エラー: ドキュメントを表示できません。", file=sys.stderr)
+            print(f"原因: {app.render_error_msg}", file=sys.stderr)
+            sys.exit(1)
 
         # SIGWINCH
         signal.signal(signal.SIGWINCH, lambda *_: app.resize_flag.set())
@@ -219,17 +270,15 @@ def run_interactive(filepath: str, *, allow_external: bool = True):
                 app.resize_flag.clear()
                 pw, _ = kitty.get_terminal_pixel_size()
                 if pw != app.canvas_width:
-                    app.rerender(pw)
+                    # 失敗しても直前フレームを保持し、原因はステータスバーに出す
+                    app.safe_rerender(pw)
                 kitty.clear_images()
                 kitty.clear_screen()
                 redraw()
             if app.reload_flag.is_set():
                 app.reload_flag.clear()
-                try:
-                    app.load()
-                    app.rerender(app.canvas_width)
-                except Exception as e:
-                    sys.stderr.write(f"reload error: {e}\r\n")
+                # 再読込・再描画の失敗はステータスバーに原因を出し、ビューアは継続する
+                app.safe_reload()
                 redraw()
 
             key = keyinput.read_key(timeout=0.15)
@@ -289,8 +338,7 @@ def process_key(app: App, key: str, content_h: int) -> str:
     elif key in ("G", "end"):
         app.viewport.y_offset = max(0, total - content_h)
     elif key == "r":
-        app.load()
-        app.rerender(app.canvas_width)
+        app.safe_reload()
     elif key == "t":
         app.show_toc = not app.show_toc
     elif key in ("+", "="):
@@ -316,11 +364,11 @@ def process_key(app: App, key: str, content_h: int) -> str:
 def handle_search_key(app: App, key: str) -> bool:
     """検索モード中のキー処理。確定(enter/escape)なら True。"""
     if key == "enter":
-        app.rerender(app.canvas_width)
+        app.safe_rerender(app.canvas_width)
         return True
     if key == "escape":
         app.search_query = ""
-        app.rerender(app.canvas_width)
+        app.safe_rerender(app.canvas_width)
         return True
     if key == "backspace":
         app.search_query = app.search_query[:-1]
