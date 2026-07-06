@@ -670,33 +670,67 @@ class Renderer:
         z = self.zoom
         dev_w = self.dev_width
         dev_h = max(8, round(total_height * z))
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, dev_w, dev_h)
-        ctx = cairo.Context(surface)
-        ctx.set_source_rgb(*THEME["bg"])
-        ctx.paint()
-        ctx.scale(z, z)   # 以降は論理座標で描画 → デバイスでは z 倍に拡大される
-
-        meta = {"headings": []}
-        match_positions = []
         q = (search_query or "").lower()
-        for node, y_top, h in positions:
-            self._draw_node(ctx, node, y_top, draw=True, ctxmeta=meta)
-            if q and self._node_text(node).lower().find(q) != -1:
-                match_positions.append(int(y_top * z))
-                # ハイライト矩形
-                ctx.set_source_rgba(*THEME["search_hl"], 0.22)
-                ctx.rectangle(LAYOUT["canvas_padding_x"] - 6, y_top - 2,
-                              L.content_width(self.canvas_width) + 12, h + 4)
-                ctx.fill()
 
-        # 見出し位置はデバイスピクセルに換算（スクロール/TOC で使う）
-        meta["headings"] = [(lvl, txt, int(yy * z)) for lvl, txt, yy in meta["headings"]]
+        # 見出し・マッチ位置は positions から一度だけ算出する。ラスタライズは
+        # サーフェス上限回避のためバンド分割し、境界をまたぐノードを複数バンドに
+        # 描くので、描画（副作用）側で数えると重複する。ここで分離しておく。
+        headings = [(node.level,
+                     "".join(s.text for s in node.spans).strip(),
+                     int(y_top * z))
+                    for node, y_top, _h in positions if node.type == "heading"]
+        match_positions = [int(y_top * z) for node, y_top, _h in positions
+                           if q and self._node_text(node).lower().find(q) != -1]
 
-        image = self._surface_to_pil(surface)
+        image = self._rasterize(positions, dev_w, dev_h, z, q)
         return RenderResult(image=image, total_height=dev_h,
-                            headings=meta["headings"],
+                            headings=headings,
                             n_matches=len(match_positions),
                             match_positions=match_positions)
+
+    # Cairo の ImageSurface は各辺 32767px が上限。縦長ドキュメントはこれを超えると
+    # CAIRO_STATUS_INVALID_SIZE（"invalid value (typically too big)..."）で落ちるため、
+    # pass-2 を縦バンドに分割して描画し PIL 上で連結する。境界をまたぐノードは両バンドに
+    # 描かれ（cairo が端をクリップ）継ぎ目なく繋がる。
+    _MAX_SURFACE_H = 32000   # 上限 32767 に少し余裕を持たせる
+
+    def _rasterize(self, positions, dev_w, dev_h, z, q) -> Image.Image:
+        band = min(dev_h, self._MAX_SURFACE_H)
+        multi = dev_h > band
+        canvas = None
+        if multi:
+            bg = tuple(round(c * 255) for c in THEME["bg"])
+            canvas = Image.new("RGBA", (dev_w, dev_h), bg + (255,))
+        sink = {"headings": []}   # _draw_node の見出し副作用の捨て先（本物は上で算出済み）
+        result = None
+        band_y0 = 0
+        while band_y0 < dev_h:
+            band_h = min(band, dev_h - band_y0)
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, dev_w, band_h)
+            ctx = cairo.Context(surface)
+            ctx.set_source_rgb(*THEME["bg"])
+            ctx.paint()
+            ctx.scale(z, z)                  # 以降は論理座標で描画
+            ctx.translate(0, -band_y0 / z)   # このバンド先頭をデバイス原点に合わせる
+            band_bottom = band_y0 + band_h
+            for node, y_top, h in positions:
+                # このバンドに掛かるノードだけ描く（cairo が上下端をクリップ）
+                if (y_top + h) * z < band_y0 or y_top * z > band_bottom:
+                    continue
+                self._draw_node(ctx, node, y_top, draw=True, ctxmeta=sink)
+                if q and self._node_text(node).lower().find(q) != -1:
+                    # ハイライト矩形
+                    ctx.set_source_rgba(*THEME["search_hl"], 0.22)
+                    ctx.rectangle(LAYOUT["canvas_padding_x"] - 6, y_top - 2,
+                                  L.content_width(self.canvas_width) + 12, h + 4)
+                    ctx.fill()
+            band_img = self._surface_to_pil(surface)
+            if multi:
+                canvas.paste(band_img, (0, band_y0))
+            else:
+                result = band_img
+            band_y0 = band_bottom
+        return canvas if multi else result
 
     @staticmethod
     def _node_text(node) -> str:

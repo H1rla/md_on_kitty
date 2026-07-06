@@ -17,3 +17,20 @@ image_id を毎回置換）は正常だった。WezTerm/kitty 非依存。
 デフォルト `recursive=True` なので必ず `recursive=False` を付ける——付けないと /tmp 配下の
 `systemd-private-*` のようなアクセス不可サブツリーで PermissionError を起こし、watcher.py の
 `except Exception: pass` に握りつぶされて無言で監視が死ぬ。
+
+## 2026-07-06 — 縦長ドキュメントで cairo が "invalid value (typically too big)"
+**What happened**: 長い .md を `mdview` で開くと、これまで動いていたのに突然
+`cairo.Error: invalid value (typically too big) for the size of the input` で落ちるように
+なった。renderer.py の pass-2（`_render_document`）がドキュメント全体を **1枚の縦長
+ImageSurface** に描いており、`dev_h = round(total_height * zoom)` が育ってエラー。
+
+**Why**: cairo の `ImageSurface` は **各辺 32767px が上限**（実測: 32767=OK, 32768=FAIL、
+エラー文言が完全一致）。ファイルが伸びる／ズームを上げると device 高さがこの上限を超え、
+`CAIRO_STATUS_INVALID_SIZE` を送出する。コード・端末・kitty とは無関係。
+
+**Rule going forward**: cairo に丸ごと1サーフェスで描くときは 32767px 上限を常に意識する。
+超えうる軸は**縦バンド分割**して描き PIL 上で連結する（`_rasterize`）。境界をまたぐノードは
+両バンドに描いて cairo に端をクリップさせれば継ぎ目なく繋がる——`ctx.scale(z,z)` の後に
+`ctx.translate(0, -band_y0/z)` でバンド先頭をデバイス原点へ合わせると、単一サーフェス版と
+**ピクセル完全一致**する（ImageChops.difference の bbox=None で検証済み）。見出し・マッチ位置は
+描画副作用に頼らず `positions` から一度だけ算出しないと、複数バンド描画で重複する。
